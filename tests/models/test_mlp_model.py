@@ -76,6 +76,52 @@ class TestMLPModelModes:
         assert torch.allclose(output, expected)
 
 
+class TestMLPModelGSDENoise:
+    """Tests for MLPModel integration with gSDE exploration."""
+
+    def test_gsde_stochastic_output_shapes(self) -> None:
+        """A gSDE actor should produce PPO-compatible action and distribution shapes."""
+        actor, obs = _make_mlp_model(
+            stochastic=True,
+            distribution_cfg={"class_name": "GSDENoiseDistribution", "init_std": 1.0},
+        )
+
+        actions = actor(obs, stochastic_output=True)
+
+        assert actions.shape == (NUM_ENVS, NUM_ACTIONS)
+        assert actor.output_mean.shape == (NUM_ENVS, NUM_ACTIONS)
+        assert actor.output_std.shape == (NUM_ENVS, NUM_ACTIONS)
+        assert len(actor.output_distribution_params) == 2
+
+    def test_gsde_deterministic_output_is_mean(self) -> None:
+        """Deterministic gSDE output should be the action mean."""
+        actor, obs = _make_mlp_model(
+            stochastic=True,
+            distribution_cfg={"class_name": "GSDENoiseDistribution", "init_std": 1.0},
+        )
+
+        det_output = actor(obs, stochastic_output=False)
+        actor(obs, stochastic_output=True)
+
+        assert torch.allclose(det_output, actor.output_mean, atol=1e-6)
+
+    def test_gsde_std_depends_on_features(self) -> None:
+        """gSDE std should change when observations produce different features."""
+        actor, obs = _make_mlp_model(
+            stochastic=True,
+            distribution_cfg={"class_name": "GSDENoiseDistribution", "init_std": 1.0},
+        )
+        shifted_obs = obs.clone()
+        shifted_obs["policy"] = shifted_obs["policy"] + 10.0
+
+        actor(obs, stochastic_output=True)
+        std = actor.output_std.detach().clone()
+        actor(shifted_obs, stochastic_output=True)
+        shifted_std = actor.output_std.detach().clone()
+
+        assert not torch.allclose(std, shifted_std, atol=1e-6)
+
+
 class TestMLPModelNormalization:
     """Tests for observation normalization integration."""
 

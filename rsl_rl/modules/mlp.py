@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from collections import OrderedDict
 from functools import reduce
 
 from rsl_rl.utils import get_param, resolve_nn_activation
@@ -76,6 +77,12 @@ class MLP(nn.Sequential):
         # Register the layers
         for idx, layer in enumerate(layers):
             self.add_module(f"{idx}", layer)
+
+    def __getitem__(self, idx):
+        """Support slicing by returning plain nn.Sequential for slice indices."""
+        if isinstance(idx, slice):
+            return nn.Sequential(OrderedDict(list(self._modules.items())[idx]))
+        return super().__getitem__(idx)
 
     def init_weights(self, scales: float | tuple[float]) -> None:
         """Initialize the weights of the MLP.

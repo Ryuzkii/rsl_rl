@@ -323,6 +323,138 @@ class HeteroscedasticGaussianDistribution(GaussianDistribution):
             torch.nn.init.constant_(mlp[-2].bias[self.output_dim :], init_std_log)  # type: ignore
 
 
+class GSDENoiseDistribution(Distribution):
+    """Gaussian distribution with generalized State-Dependent Exploration (gSDE).
+
+    The MLP outputs the action mean while the model also passes the pre-output features to this distribution. The action
+    standard deviation is computed from those features and a learnable log-standard-deviation matrix following:
+
+    ``std = sqrt(features**2 @ exp(log_std)**2 + epsilon)``.
+    """
+
+    requires_features: bool = True
+
+    def __init__(
+        self,
+        output_dim: int,
+        init_std: float = 1.0,
+        feature_dim: int | None = None,
+        std_range: tuple[float, float] = (1e-6, 1e6),
+        epsilon: float = 1e-6,
+        learn_std: bool = True,
+    ) -> None:
+        """Initialize the gSDE distribution module.
+
+        Args:
+            output_dim: Dimension of the action/output space.
+            init_std: Initial standard deviation for each feature-action exploration weight.
+            feature_dim: Dimension of the pre-output MLP features. If ``None``, inferred from the MLP head.
+            std_range: Range for the exploration weight standard deviation.
+            epsilon: Numerical stability term added to the action variance.
+            learn_std: Whether the exploration weight standard deviation should be learnable.
+        """
+        super().__init__(output_dim)
+        self.init_std = init_std
+        self.feature_dim = feature_dim
+        self.epsilon = epsilon
+        self.learn_std = learn_std
+
+        self.std_range = list(std_range)
+        self.std_range[0] = max(self.std_range[0], 1e-6)
+        self.log_std_range = [float(np.log(self.std_range[0])), float(np.log(self.std_range[1]))]
+
+        if feature_dim is not None:
+            self.log_std_param = nn.Parameter(
+                torch.log(init_std * torch.ones(feature_dim, output_dim)), requires_grad=learn_std
+            )
+        else:
+            self.register_parameter("log_std_param", None)
+
+        self._distribution: Normal | None = None
+
+        Normal.set_default_validate_args(False)
+
+    def _ensure_log_std_param(self, feature_dim: int, device: torch.device | None = None) -> None:
+        """Create the log-std matrix once the feature dimension is known."""
+        if self.log_std_param is not None:
+            if self.log_std_param.shape != (feature_dim, self.output_dim):
+                raise ValueError(
+                    f"GSDENoiseDistribution expected feature_dim={self.log_std_param.shape[0]}, got {feature_dim}."
+                )
+            return
+        init = torch.log(torch.full((feature_dim, self.output_dim), self.init_std, device=device))
+        self.log_std_param = nn.Parameter(init, requires_grad=self.learn_std)
+        self.feature_dim = feature_dim
+
+    def update(self, mlp_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> None:
+        """Update the gSDE Gaussian distribution from ``(mean, features)``."""
+        if not isinstance(mlp_output, tuple) or len(mlp_output) != 2:
+            raise ValueError("GSDENoiseDistribution.update expects a tuple of (mean, features).")
+        mean, features = mlp_output
+        self._ensure_log_std_param(features.shape[-1], features.device)
+        log_std = self.log_std_param.clamp(self.log_std_range[0], self.log_std_range[1])  # type: ignore[union-attr]
+        std_matrix = torch.exp(log_std)
+        variance = torch.mm(features.square(), std_matrix.square())
+        std = torch.sqrt(variance + self.epsilon)
+        self._distribution = Normal(mean, std)
+
+    def sample(self) -> torch.Tensor:
+        """Sample from the gSDE Gaussian distribution."""
+        return self._distribution.sample()  # type: ignore
+
+    def deterministic_output(self, mlp_output: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Extract the mean from the MLP output."""
+        if isinstance(mlp_output, tuple):
+            return mlp_output[0]
+        return mlp_output
+
+    def as_deterministic_output_module(self) -> nn.Module:
+        """Return an export-friendly module that extracts the mean."""
+        return _IdentityDeterministicOutput()
+
+    @property
+    def input_dim(self) -> int:
+        """Return the action-mean dimension required from the MLP."""
+        return self.output_dim
+
+    @property
+    def mean(self) -> torch.Tensor:
+        """Return the mean of the current Gaussian distribution."""
+        return self._distribution.mean  # type: ignore
+
+    @property
+    def std(self) -> torch.Tensor:
+        """Return the state-dependent action standard deviation."""
+        return self._distribution.stddev  # type: ignore
+
+    @property
+    def entropy(self) -> torch.Tensor:
+        """Return the entropy of the distribution, summed over actions."""
+        return self._distribution.entropy().sum(dim=-1)  # type: ignore
+
+    @property
+    def params(self) -> tuple[torch.Tensor, ...]:
+        """Return ``(mean, std)`` for PPO storage and KL computation."""
+        return (self.mean, self.std)
+
+    def log_prob(self, outputs: torch.Tensor) -> torch.Tensor:
+        """Compute the log probability under the gSDE Gaussian, summed over actions."""
+        return self._distribution.log_prob(outputs).sum(dim=-1)  # type: ignore
+
+    def kl_divergence(self, old_params: tuple[torch.Tensor, ...], new_params: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        """Compute KL(old || new) between two diagonal Gaussian action distributions."""
+        old_mean, old_std = old_params
+        new_mean, new_std = new_params
+        return torch.distributions.kl_divergence(Normal(old_mean, old_std), Normal(new_mean, new_std)).sum(dim=-1)
+
+    def init_mlp_weights(self, mlp: nn.Module) -> None:
+        """Infer the pre-output feature dimension from the final linear layer if needed."""
+        final_linear = next((module for module in reversed(mlp) if isinstance(module, nn.Linear)), None)
+        if final_linear is None:
+            raise ValueError("GSDENoiseDistribution requires an MLP with a final linear layer.")
+        self._ensure_log_std_param(final_linear.in_features)
+
+
 class BetaDistribution(Distribution):
     """Beta distribution module for bounded action spaces.
 

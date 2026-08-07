@@ -98,7 +98,7 @@ class MLPModel(nn.Module):
         # Get MLP input latent
         latent = self.get_latent(obs, masks, hidden_state)
         # MLP forward pass
-        mlp_output = self.mlp(latent)
+        mlp_output = self._forward_mlp(latent)
         # If stochastic output is requested, update the distribution and sample from it, otherwise return MLP output
         if self.distribution is not None:
             if stochastic_output:
@@ -106,6 +106,14 @@ class MLPModel(nn.Module):
                 return self.distribution.sample()
             return self.distribution.deterministic_output(mlp_output)
         return mlp_output
+
+    def _forward_mlp(self, latent: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run the MLP and optionally return pre-output features for feature-conditioned distributions."""
+        if self.distribution is not None and getattr(self.distribution, "requires_features", False):
+            features = self.mlp[:-1](latent)
+            output = self.mlp[-1](features)
+            return output, features
+        return self.mlp(latent)
 
     def get_latent(
         self, obs: TensorDict, masks: torch.Tensor | None = None, hidden_state: HiddenState = None

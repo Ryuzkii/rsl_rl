@@ -8,7 +8,12 @@
 import math
 import torch
 
-from rsl_rl.modules.distribution import BetaDistribution, GaussianDistribution, HeteroscedasticGaussianDistribution
+from rsl_rl.modules.distribution import (
+    BetaDistribution,
+    GaussianDistribution,
+    GSDENoiseDistribution,
+    HeteroscedasticGaussianDistribution,
+)
 
 
 class TestGaussianDistribution:
@@ -249,6 +254,72 @@ class TestHeteroscedasticGaussianDistribution:
         """The minimum of std_range should be floored to 1e-6 for numerical stability."""
         dist = HeteroscedasticGaussianDistribution(output_dim=2, init_std=1.0, std_type="scalar", std_range=(0.0, 10.0))
         assert dist.std_range[0] == 1e-6
+
+
+class TestGSDENoiseDistribution:
+    """Tests for ``GSDENoiseDistribution``."""
+
+    def test_log_std_shape_with_feature_dim(self) -> None:
+        """The learnable log-std matrix should be feature_dim x action_dim."""
+        dist = GSDENoiseDistribution(output_dim=3, init_std=1.0, feature_dim=5)
+        assert dist.log_std_param.shape == (5, 3)
+
+    def test_std_matches_gsde_formula(self) -> None:
+        """The action std should match sqrt(features^2 @ exp(log_std)^2 + eps)."""
+        dist = GSDENoiseDistribution(output_dim=2, init_std=1.0, feature_dim=3, epsilon=1e-6)
+        mean = torch.zeros(2, 2)
+        features = torch.tensor([[1.0, 2.0, 3.0], [0.5, -1.0, 2.0]])
+        with torch.no_grad():
+            dist.log_std_param.copy_(torch.log(torch.tensor([[0.2, 0.5], [0.3, 0.7], [0.4, 0.9]])))
+
+        dist.update((mean, features))
+
+        expected_variance = torch.mm(features.square(), torch.exp(dist.log_std_param).square())
+        expected_std = torch.sqrt(expected_variance + dist.epsilon)
+        assert torch.allclose(dist.std, expected_std, atol=1e-6)
+
+    def test_log_prob_entropy_and_params_shapes(self) -> None:
+        """Distribution outputs should have PPO-compatible shapes."""
+        dist = GSDENoiseDistribution(output_dim=4, init_std=1.0, feature_dim=6)
+        mean = torch.zeros(8, 4)
+        features = torch.randn(8, 6)
+        dist.update((mean, features))
+        sample = dist.sample()
+        params = dist.params
+
+        assert sample.shape == (8, 4)
+        assert dist.log_prob(sample).shape == (8,)
+        assert dist.entropy.shape == (8,)
+        assert params[0].shape == (8, 4)
+        assert params[1].shape == (8, 4)
+
+    def test_kl_divergence_identical_is_zero(self) -> None:
+        """KL should be zero for identical diagonal Gaussian parameters."""
+        dist = GSDENoiseDistribution(output_dim=2, init_std=1.0, feature_dim=3)
+        mean = torch.randn(5, 2)
+        features = torch.randn(5, 3)
+        dist.update((mean, features))
+        params = dist.params
+
+        kl = dist.kl_divergence(params, params)
+
+        assert torch.allclose(kl, torch.zeros(5), atol=1e-6)
+
+    def test_gradient_flows_to_log_std(self) -> None:
+        """The log probability should propagate gradients to the gSDE log-std matrix."""
+        dist = GSDENoiseDistribution(output_dim=2, init_std=1.0, feature_dim=3)
+        mean = torch.randn(4, 2, requires_grad=True)
+        features = torch.randn(4, 3, requires_grad=True)
+        dist.update((mean, features))
+        sample = dist.sample().detach()
+
+        loss = -dist.log_prob(sample).mean()
+        loss.backward()
+
+        assert dist.log_std_param.grad is not None
+        assert not torch.all(dist.log_std_param.grad == 0)
+        assert mean.grad is not None
+        assert features.grad is not None
 
 
 class TestBetaDistribution:
